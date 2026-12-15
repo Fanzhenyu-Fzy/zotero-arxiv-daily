@@ -1,7 +1,9 @@
 """Tests for ArxivRetriever."""
 
 import time
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import feedparser
 
@@ -251,4 +253,52 @@ def test_retrieve_raw_papers_retries_on_http_failure(config, mock_feedparser, mo
     raw = retriever._retrieve_raw_papers()
     assert len(calls) == 2
     assert len(raw) > 0
+
+
+def test_empty_rss_uses_current_arxiv_listing(config, monkeypatch):
+    listing_date = (datetime.now(ZoneInfo("America/New_York")) - timedelta(days=1)).strftime("%A, %d %B %Y")
+    listing_html = f"""
+    <h3>Showing new listings for {listing_date}</h3>
+    <dl id="articles">
+      <h3>New submissions (showing 1 of 1 entries)</h3>
+      <dt><a href="/abs/2612.17398">arXiv:2612.17398</a></dt>
+      <dd><div class="list-title">Title: New paper</div>
+          <div class="list-authors"><a>Alice</a></div>
+          <div class="list-subjects"><span class="primary-subject">Artificial Intelligence (cs.AI)</span></div>
+          <p class="mathjax">A useful abstract.</p></dd>
+    </dl>
+    <dl id="articles">
+      <h3>Cross submissions (showing 1 of 1 entries)</h3>
+      <dt><a href="/abs/2612.17400">arXiv:2612.17400</a></dt>
+      <dd><div class="list-title">Title: Cross paper</div>
+          <div class="list-authors"><a>Bob</a></div>
+          <div class="list-subjects"><span class="primary-subject">Computer Vision (cs.CV)</span></div>
+          <p class="mathjax">Another abstract.</p></dd>
+    </dl>
+    <dl id="articles">
+      <h3>Replacement submissions (showing 1 of 1 entries)</h3>
+      <dt><a href="/abs/2612.17401">arXiv:2612.17401</a></dt>
+      <dd><div class="list-title">Title: Revised paper</div>
+          <p class="mathjax">Not a new paper.</p></dd>
+    </dl>"""
+    monkeypatch.setattr(arxiv_retriever.feedparser, "parse", lambda _: SimpleNamespace(
+        status=200, bozo=False, feed=SimpleNamespace(title="arXiv feed"), entries=[]
+    ))
+    monkeypatch.setattr(arxiv_retriever.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        content=listing_html.encode(), raise_for_status=lambda: None
+    ))
+    retriever = ArxivRetriever(config)
+
+    assert [paper.title for paper in retriever._retrieve_raw_papers()] == ["New paper"]
+    config.source.arxiv.include_cross_list = True
+    assert [paper.title for paper in retriever._retrieve_raw_papers()] == ["New paper", "Cross paper"]
+
+
+def test_stale_arxiv_listing_is_not_reused(config, monkeypatch):
+    stale_date = (datetime.now(ZoneInfo("America/New_York")) - timedelta(days=2)).strftime("%A, %d %B %Y")
+    listing_html = f"<h3>Showing new listings for {stale_date}</h3><dl id='articles'></dl>"
+    monkeypatch.setattr(arxiv_retriever.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        content=listing_html.encode(), raise_for_status=lambda: None
+    ))
+    assert arxiv_retriever._papers_from_listing("cs.AI", False) == []
 
