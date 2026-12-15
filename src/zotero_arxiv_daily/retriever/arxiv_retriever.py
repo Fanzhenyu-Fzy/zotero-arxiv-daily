@@ -4,7 +4,7 @@ from arxiv import Result as ArxivResult
 from ..protocol import Paper
 from ..utils import extract_markdown_from_pdf, extract_tex_code_from_tar
 import calendar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import multiprocessing
 import os
 from queue import Empty
@@ -13,6 +13,9 @@ from tempfile import TemporaryDirectory
 import time
 from time import sleep
 from typing import Any, Callable, TypeVar
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+from lxml import html
 from loguru import logger
 import requests
 import feedparser
@@ -207,6 +210,72 @@ def _entry_to_arxiv_result(entry: Any) -> ArxivResult:
     )
 
 
+def _papers_from_listing(category: str, include_cross_list: bool) -> list[ArxivResult]:
+    url = f"https://arxiv.org/list/{category}/new"
+    response = requests.get(url, timeout=DOWNLOAD_TIMEOUT)
+    response.raise_for_status()
+    page = html.fromstring(response.content)
+    heading = page.xpath("//h3[contains(text(), 'Showing new listings for ')]")
+    if not heading:
+        raise RuntimeError(f"No listing date found at {url}")
+
+    listing_date = datetime.strptime(
+        heading[0].text_content().strip().removeprefix("Showing new listings for "),
+        "%A, %d %B %Y",
+    ).date()
+    expected_date = datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
+    if listing_date != expected_date:
+        logger.info(f"No current arXiv listing for {category} (latest: {listing_date})")
+        return []
+
+    articles = page.xpath("//dl[@id='articles']")
+    if not articles:
+        raise RuntimeError(f"No article list found at {url}")
+
+    papers = []
+    section = None
+    allowed_sections = {"New submissions", "Cross submissions"} if include_cross_list else {"New submissions"}
+    for article_list in articles:
+        section = None
+        for node in article_list:
+            if node.tag == "h3":
+                section = node.text_content().strip().split(" (")[0]
+                continue
+            if node.tag != "dt" or section not in allowed_sections:
+                continue
+            details = node.getnext()
+            if details is None or details.tag != "dd":
+                continue
+            link = node.xpath(".//a[starts-with(@href, '/abs/')]/@href")
+            title = details.xpath(".//div[contains(@class, 'list-title')]")
+            abstract = details.xpath(".//p[contains(@class, 'mathjax')]")
+            if not link or not title or not abstract:
+                continue
+            paper_id = link[0].removeprefix("/abs/")
+            authors = [a.text_content().strip() for a in details.xpath(".//div[contains(@class, 'list-authors')]//a")]
+            subjects = details.xpath(".//div[contains(@class, 'list-subjects')]")
+            categories = re.findall(r"\(([a-z-]+\.[A-Za-z0-9-]+)\)", subjects[0].text_content()) if subjects else []
+            primary = details.xpath(".//span[contains(@class, 'primary-subject')]")
+            primary_category = re.search(r"\(([^)]+)\)", primary[0].text_content()).group(1) if primary else category
+            comments = details.xpath(".//div[contains(@class, 'list-comments')]")
+            entry = SimpleNamespace(
+                id=f"oai:arXiv.org:{paper_id}",
+                title=title[0].text_content().removeprefix("Title:").strip(),
+                author="",
+                authors=[{"name": name} for name in authors],
+                summary=abstract[0].text_content(),
+                link=f"https://arxiv.org/abs/{paper_id}",
+                tags=[{"term": term} for term in categories],
+                arxiv_primary_category={"term": primary_category},
+                published_parsed=listing_date.timetuple(),
+                updated_parsed=listing_date.timetuple(),
+                arxiv_comment=comments[0].text_content().removeprefix("Comments:").strip() if comments else "",
+            )
+            papers.append(_entry_to_arxiv_result(entry))
+    logger.info(f"Retrieved {len(papers)} arXiv papers from {category} listing for {listing_date}")
+    return papers
+
+
 @register_retriever("arxiv")
 class ArxivRetriever(BaseRetriever):
     def __init__(self, config):
@@ -255,6 +324,20 @@ class ArxivRetriever(BaseRetriever):
                 f"Failed to fetch valid arxiv RSS feed from {rss_url} after {retry_num} attempts "
                 f"(status={status}, bozo_exception={bozo_exc})"
             )
+
+        if not feed.entries:
+            logger.warning(f"arXiv RSS feed is empty ({rss_url}); checking current listings")
+            listed_papers = []
+            seen_ids = set()
+            for category in self.config.source.arxiv.category:
+                for paper in _papers_from_listing(category, include_cross_list):
+                    paper_id = paper.get_short_id()
+                    if paper_id not in seen_ids:
+                        seen_ids.add(paper_id)
+                        listed_papers.append(paper)
+            if self.config.executor.debug:
+                listed_papers = listed_papers[:10]
+            return listed_papers
 
         allowed_announce_types = {"new", "cross"} if include_cross_list else {"new"}
         target_entries = [
